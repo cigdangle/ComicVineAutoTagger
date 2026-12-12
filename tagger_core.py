@@ -24,6 +24,8 @@ class CoverGuess(BaseModel):
     cover_year: int | None = None
     cover_month: int | None = None
     creator_last_name: str | None = None
+    language_iso: str = "en"
+    isbn: str | None = None
 
 def get_drives():
     m = ctypes.windll.kernel32.GetLogicalDrives()
@@ -36,11 +38,12 @@ def get_drives():
     except OSError: pass
     return [drvs[k] for k in sorted(drvs)]
 
-def get_pages(p: Path) -> list[tuple[bytes, str]]:
+def get_pages(p: Path) -> tuple[list[tuple[bytes, str]], int]:
     with open_arc(p) as a:
         imgs = sorted(f for f in a.namelist() if f.lower().endswith(EXTS) and not f.startswith("__MACOSX"))
         if not imgs: raise ValueError("No images in archive")
-        return [(a.read(fn), "image/png" if fn.lower().endswith(".png") else "image/jpeg") for fn in imgs[:2]]
+        pages = [(a.read(fn), "image/png" if fn.lower().endswith(".png") else "image/jpeg") for fn in imgs[:2]]
+        return pages, len(imgs)
 
 def id_cover(pages: list[tuple[bytes, str]], client: genai.Client, filepath: Path) -> CoverGuess:
     prompt = (
@@ -48,7 +51,7 @@ def id_cover(pages: list[tuple[bytes, str]], client: genai.Client, filepath: Pat
         f"Filename: '{filepath.name}' | Folder: '{filepath.parent.name}'\n"
         "Check any indicia/copyright text on Page 2 for the exact legal series title, publisher, and year. "
         "Do NOT add franchise prefixes (like 'Angel:' or 'Batman:') unless shown on the cover, indicia, or filename. "
-        "Extract series_name, alternate_series_name, issue_number, publisher, cover_year, cover_month (1-12), and one creator_last_name."
+        "Extract series_name, alternate_series_name, issue_number, publisher, cover_year, cover_month (1-12), creator_last_name, language_iso (2-letter ISO code like 'en'), and isbn (if printed)."
     )
     parts = [types.Part.from_bytes(data=b, mime_type=m) for b, m in pages] + [prompt]
     for attempt in range(4):
@@ -63,11 +66,16 @@ def id_cover(pages: list[tuple[bytes, str]], client: genai.Client, filepath: Pat
             if e.code == 429 and attempt < 3: time.sleep(15 * (attempt + 1))
             else: raise
 
-def make_xml(issue, vol) -> str:
+def make_xml(issue, vol, guess: CoverGuess | None = None, page_count: int = 0) -> str:
     root = ET.Element("ComicInfo")
     add = lambda t, v: setattr(ET.SubElement(root, t), "text", str(v).strip()) if v and str(v).strip() else None
     vol_name = vol.name if vol else (issue.volume.name if issue.volume else None)
-    for k, v in [("Title", issue.name), ("Series", vol_name), ("Volume", getattr(vol, "start_year", None)), ("Number", issue.number), ("Summary", issue.description), ("Web", issue.site_url)]: add(k, v)
+    pub = vol.publisher.name if getattr(vol, "publisher", None) else getattr(guess, "publisher", None)
+    isbn = getattr(issue, "isbn", None) or getattr(guess, "isbn", None)
+    if not isbn and getattr(issue, "description", None):
+        if m := re.search(r"ISBN(?:-1[03])?:?\s*([0-9X-]{10,17})", issue.description, re.I): isbn = m.group(1).replace("-", "")
+    for k, v in [("Title", issue.name), ("Series", vol_name), ("Volume", getattr(vol, "start_year", None)), ("Number", issue.number), ("Summary", issue.description), ("Web", issue.site_url), ("Publisher", pub), ("LanguageISO", getattr(guess, "language_iso", "en") or "en"), ("ISBN", isbn)]: add(k, v)
+    if page_count > 0: add("PageCount", page_count)
     if issue.cover_date: add("Year", issue.cover_date.year); add("Month", issue.cover_date.month); add("Day", issue.cover_date.day)
     roles = {k: [] for k in ("writer", "penciller", "inker", "colorist", "letterer", "cover")}
     for p in getattr(issue, "creators", []):
@@ -262,7 +270,8 @@ def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, o
                 t0 = time.perf_counter()
                 log(f"\n[{i}/{tot}] {f.name}")
                 try:
-                    guess = id_cover(get_pages(f), client, f)
+                    pages, page_count = get_pages(f)
+                    guess = id_cover(pages, client, f)
                     log(f"  -> Cover: {guess.series_name} #{guess.issue_number} ({guess.publisher or '?'}, {guess.cover_year or '?'}) [{time.perf_counter() - t0:.1f}s]")
                 except Exception as e:
                     err_cnt += 1
@@ -278,7 +287,7 @@ def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, o
                 for attempt in range(3):
                     try:
                         if (match := get_cv_issue(guess, cv, log, stop_ev)):
-                            dest = write_and_organize(f, make_xml(*match), out_root)
+                            dest = write_and_organize(f, make_xml(*match, guess=guess, page_count=page_count), out_root)
                             ok += 1
                             log(f"  -> [OK] Saved: {dest.parent.name}\\{dest.name} (Total: {time.perf_counter() - t0:.1f}s)")
                             done_f.open("a", encoding="utf-8").write(f"{f}\n")
