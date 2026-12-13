@@ -111,90 +111,48 @@ def make_xml(issue, vol, guess: CoverGuess | None = None, page_count: int = 0) -
     for k, t in [("writer","Writer"),("penciller","Penciller"),("inker","Inker"),("colorist","Colorist"),("letterer","Letterer"),("cover","CoverArtist")]: add(t, ", ".join(roles[k]))
     ET.indent(root, space="  "); return ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
 
-def write_and_organize(p: Path, xml_str: str, out_root: Path) -> Path:
-    root = ET.fromstring(xml_str); series = clean(root.findtext("Series") or "Unknown Series")
-    issue_year = clean(root.findtext("Year") or "Unknown"); vol_year = clean(root.findtext("Volume") or issue_year)
-    base = f"{series} ({vol_year})"; dest_dir = out_root / base; dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_file = dest_dir / f"{base} {clean(pad(root.findtext('Number') or '0'))}.cbz"
-    fd, tmp_s = tempfile.mkstemp(suffix=".cbz"); os.close(fd); tmp = Path(tmp_s)
-    try:
-        with open_arc(p) as ain, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
-            for item in ain.infolist():
-                n = getattr(item, "filename", str(item))
-                if not n.endswith("/") and Path(n).name.lower() != "comicinfo.xml": zout.writestr(n, ain.read(n))
-            zout.writestr("ComicInfo.xml", xml_str.encode("utf-8"))
-        shutil.copyfile(str(tmp), str(dest_file)); return dest_file
-    finally:
-        if tmp.exists(): tmp.unlink()
-    ok = err_cnt = 0
-    err_log = Path("error_log.txt")
-    try:
-        log("Scanning...", "muted")
-        out_root.mkdir(parents=True, exist_ok=True)
-        done_f = out_root / ".processed_log.txt"
-        done = set(done_f.read_text("utf-8").splitlines()) if done_f.exists() else set()
-        files = [
-            Path(r) / f for p in paths
-            for r, ds, fs in (os.walk(p, onerror=lambda _: None) if p.is_dir() else [(p.parent, [], [p.name])])
-            for f in sorted(fs)
-            if not ds.__setitem__(slice(None), [d for d in ds if not d.startswith(("#", "@", "."))])
-            and f.lower().endswith((".cbz", ".cbr", ".cb7")) and str(Path(r) / f) not in done
-        ]
-        if not files:
-            return log("[!] No new comics to process.", "warn")
-        tot = len(files)
-        on_prog(0, tot, ok, err_cnt)
-        client, cv = genai.Client(api_key=g), Comicvine(api_key=c, timeout=60)
-        cv.key = c
-        try:
-            for i, f in enumerate(files, 1):
-                if stop_ev.is_set():
-                    log("\n[!] Stopped by user.", "warn")
-                    break
-                log(f"\n[{i}/{tot}] {f.name}")
-                try:
-                    guess = id_cover(get_pages(f), client, f)
-                    log(f"  -> Cover: {guess.series_name} #{guess.issue_number} ({guess.publisher or '?'}, {guess.cover_year or '?'})")
-                except Exception as e:
-                    err_cnt += 1
-                    msg = str(e)
-                    log(f"  -> [ERROR] {msg}")
-                    err_log.open("a", encoding="utf-8").write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {f} | ERROR: {msg}\n")
-                    if any(k in msg.lower() for k in ("402", "depleted", "per day", "generate_content_free_tier_requests")):
-                        log("\n[!] API credits exhausted. Stopping!", "warn")
-                        break
-                    on_prog(i, tot, ok, err_cnt)
-                    continue
-                for attempt in range(3):
-                    try:
-                        if (match := get_cv_issue(guess, cv, log)):
-                            dest = write_and_organize(f, make_xml(*match), out_root)
-                            ok += 1
-                            log(f"  -> [OK] Saved: {dest.parent.name}\\{dest.name}")
-                            done_f.open("a", encoding="utf-8").write(f"{f}\n")
-                        else:
-                            err_cnt += 1
-                            err_log.open("a", encoding="utf-8").write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {f} | Unmatched ({guess.series_name} #{guess.issue_number})\n")
-                        break
-                    except Exception as e:
-                        msg = str(e)
-                        if attempt < 2 and any(k in msg.lower() for k in ("too long", "timeout", "timed out", "502", "503", "504", "connection")):
-                            log(f"  -> [!] ComicVine timeout, retrying ({attempt + 2}/3)...", "warn")
-                            time.sleep(5 * (attempt + 1))
-                            continue
-                        err_cnt += 1
-                        log(f"  -> [ERROR] {msg}")
-                        err_log.open("a", encoding="utf-8").write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {f} | ERROR: {msg}\n")
-                        break
-                on_prog(i, tot, ok, err_cnt)
-        finally:
-            client.close()
-    except Exception as fatal:
-        tb = traceback.format_exc()
-        log(f"\n[FATAL ERROR] {fatal}\n{tb}")
-    finally:
-        log("\n--- Done! ---", "muted")
-        on_done()
+TEMPLATE_VARS = ["{Publisher}", "{Series}", "{Volume}", "{Number}", "{RawNumber}", "{Title}", "{Year}", "{Month}"]
+
+def clean_part(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "", str(s or "")).strip()
+
+def format_template(tpl: str, meta: dict[str, str], is_path: bool = False) -> str:
+    def repl(m):
+        return clean_part(meta.get(m.group(0), ""))
+    out = re.sub(r"\{[A-Za-z]+\}", repl, tpl)
+    if is_path:
+        parts = [clean_part(p) for p in re.split(r"[\\/]+", out) if clean_part(p)]
+        return str(Path(*parts)) if parts else ""
+    out = re.sub(r"\(\s*\)|\[\s*\]", "", out)
+    out = re.sub(r"\s{2,}", " ", out).strip(" -_.")
+    return clean_part(out) or "Unknown_Comic"
+
+def write_and_organize(src: Path, xml: str, out_root: Path, dir_tpl: str = "{Series} ({Volume})", file_tpl: str = "{Series} ({Volume}) {Number}") -> Path:
+    root = ET.fromstring(xml)
+    get_t = lambda tag: (root.findtext(tag) or "").strip()
+    raw_num = get_t("Number") or "0"
+    pad_num = f"{int(m.group(1)):04d}{m.group(2)}" if (m := re.match(r"^(\d+)(.*)$", raw_num)) else raw_num
+    meta = {
+        "{Publisher}": get_t("Publisher") or "Unknown Publisher",
+        "{Series}": get_t("Series") or "Unknown Series",
+        "{Volume}": get_t("Volume") or get_t("Year") or "0000",
+        "{Number}": pad_num,
+        "{RawNumber}": raw_num,
+        "{Title}": get_t("Title"),
+        "{Year}": get_t("Year") or "0000",
+        "{Month}": f"{int(get_t('Month')):02d}" if get_t("Month").isdigit() else "00",
+    }
+    sub_dir = format_template(dir_tpl, meta, is_path=True)
+    dest_dir = out_root / sub_dir if sub_dir else out_root
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{format_template(file_tpl, meta, is_path=False)}.cbz"
+    with open_arc(src) as zin, zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            fn = item.filename if hasattr(item, "filename") else item
+            if not fn.endswith("/") and Path(fn).name.lower() != "comicinfo.xml":
+                zout.writestr(fn, zin.read(fn))
+        zout.writestr("ComicInfo.xml", xml.encode("utf-8"))
+    return dest
 
 def cv_call(fn, log, stop_ev, *args, **kwargs):
     for attempt in range(4):
@@ -337,7 +295,7 @@ def get_cv_issue(g: CoverGuess, cv: Comicvine, api_key: str, log, stop_ev):
             break
     log(f"  [!] Issue #{g.issue_number} ({g.cover_year}) not matched")
 
-def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, on_prog, on_done):
+def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, on_prog, on_done, dir_tpl: str = "{Series} ({Volume})", file_tpl: str = "{Series} ({Volume}) {Number}"):
     ok = err_cnt = 0
     err_log = Path("error_log.txt")
     try:
@@ -381,7 +339,7 @@ def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, o
                 for attempt in range(3):
                     try:
                         if (match := get_cv_issue(guess, cv, c, log, stop_ev)):
-                            dest = write_and_organize(f, make_xml(*match, guess=guess, page_count=page_count), out_root)
+                            dest = write_and_organize(f, make_xml(*match, guess=guess, page_count=page_count), out_root, dir_tpl, file_tpl)
                             ok += 1
                             log(f"  -> [OK] Saved: {dest.parent.name}\\{dest.name} (Total: {time.perf_counter() - t0:.1f}s)")
                             done_f.open("a", encoding="utf-8").write(f"{f}\n")
