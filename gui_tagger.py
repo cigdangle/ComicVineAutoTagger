@@ -35,7 +35,7 @@ class App(TkinterDnD.Tk):
 
         db = tk.Frame(self, bg=C["acc"], padx=1, pady=1); db.pack(fill="x", padx=16, pady=(2, 8))
         df = tk.Frame(db, bg=C["drop"], height=44); df.pack(fill="both", expand=True); df.pack_propagate(False)
-        dl = tk.Label(df, text="⬇  Drag & Drop .CBZ / .CBR files or folders here", bg=C["drop"], fg="#93c5fd", font=("Segoe UI", 9, "bold")); dl.pack(expand=True, fill="both")
+        dl = tk.Label(df, text="⬇  Drag & Drop .CBZ / .CBR / .CB7 files or folders here", bg=C["drop"], fg="#93c5fd", font=("Segoe UI", 9, "bold")); dl.pack(expand=True, fill="both")
         for w in (df, dl): w.drop_target_register(DND_FILES); w.dnd_bind("<<Drop>>", lambda e: self.queue([Path(p) for p in self.tk.splitlist(e.data)]))
 
         sb = ttk.Frame(self); sb.pack(fill="x", padx=16, pady=(0, 3))
