@@ -20,6 +20,8 @@ if (_7z := _BASE / "7z.exe").exists():
     rarfile.UNRAR_TOOL = str(_7z)
 
 VOL_CACHE = {}
+ISS_CACHE = {}
+
 EXTS = (".jpg", ".jpeg", ".png", ".webp")
 clean = lambda s: re.sub(r'[\\/:*?"<>|]', "", str(s or "Unknown")).strip().rstrip(".")
 pad = lambda n: f"{int(m.group(1)):04d}{m.group(2)}" if (m := re.match(r"^(\d+)(.*)$", str(n or "0").strip())) else str(n or "0").strip().zfill(4)
@@ -160,29 +162,34 @@ def write_and_organize(src: Path, xml: str, out_root: Path, dir_tpl: str = "{Ser
         zout.writestr("ComicInfo.xml", xml.encode("utf-8"))
     return dest
 
+_LAST_CV_CALL = 0.0
+
 def cv_call(fn, log, stop_ev, *args, **kwargs):
-    for attempt in range(4):
-        if stop_ev.is_set():
-            return []
+    global _LAST_CV_CALL
+    for attempt in range(5):
+        if stop_ev.is_set(): raise InterruptedError("Stopped")
+        wait = 4.5 - (time.monotonic() - _LAST_CV_CALL)
+        if wait > 0:
+            stop_ev.wait(wait)
+            if stop_ev.is_set(): raise InterruptedError("Stopped")
         try:
-            time.sleep(1.5)
-            return fn(*args, **kwargs)
+            t0 = time.monotonic()
+            res = fn(*args, **kwargs)
+            if time.monotonic() - t0 >= 0.15:
+                _LAST_CV_CALL = time.monotonic()
+            return res
         except Exception as e:
             msg = str(e).lower()
-            if any(k in msg for k in ("rate limit", "slow down", "420", "429")):
-                wait = 65 * (attempt + 1)
-                log(f"  -> [!] ComicVine rate limit hit, cooling down {wait}s...", "warn")
-                for _ in range(wait):
-                    if stop_ev.is_set():
-                        return []
-                    time.sleep(1)
-                continue
-            if attempt < 2 and any(k in msg for k in ("too long", "timeout", "timed out", "502", "503", "504", "connection")):
-                log(f"  -> [!] ComicVine timeout, retrying ({attempt + 2}/3)...", "warn")
-                time.sleep(5 * (attempt + 1))
-                continue
-            raise
-    return fn(*args, **kwargs)
+            if any(k in msg for k in ("420", "429", "rate limit", "too many requests")):
+                cool = 900 if attempt >= 1 else 120
+                log(f"  -> [!] ComicVine rate limit hit, cooling down {cool}s...", "warn")
+                stop_ev.wait(cool)
+            elif any(k in msg for k in ("timeout", "timed out", "connection", "502", "503", "504")):
+                if attempt == 4: raise
+                log(f"  -> [!] ComicVine timeout, retrying ({attempt + 2}/5)...", "warn")
+                stop_ev.wait(5 * (attempt + 1))
+            else:
+                raise
 
 def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log, stop_ev):
     raw_num = str(g.issue_number or "").strip()
@@ -241,7 +248,7 @@ def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log
                         elif iss_n > 50 and ydiff > 4: sc += 0.35
                         elif abs(ydiff) <= 2: sc += 0.15
                     vol_cands.append((sc, v))
-            if sum(1 for sc, _ in vol_cands if sc >= 1.5) >= 2:
+            if any(sc >= 1.35 for sc, _ in vol_cands):
                 break
         if len(vol_cands) >= 20:
             try:
@@ -271,10 +278,10 @@ def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log
     iss_n = int(m.group(1)) if (m := re.match(r"^(\d+)", raw_num)) else 1
     for v_score, v in vol_cands[:(25 if iss_n > 50 else 8)]:
         if stop_ev.is_set(): return None
-        issues = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id},issue_number:{g.issue_number}"})
-        if not issues and v_score >= 1.25 and str(g.issue_number).strip() in ("1", "0", ""):
-            all_iss = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id}", "limit": 5})
-            if 1 <= len(all_iss) <= 5:
+        issues = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id},issue_number:{raw_num}"})
+        if not issues and v_score >= 1.25 and raw_num in ("1", "0", ""):
+            all_iss = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id}"})
+            if len(all_iss) == 1 and str(getattr(all_iss[0], "issue_number", "")).strip() in ("", "0", "1"):
                 issues = all_iss
         for iss in issues:
             sc = v_score
