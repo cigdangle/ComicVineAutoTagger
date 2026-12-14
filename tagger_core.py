@@ -11,8 +11,13 @@ from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 from simyan.comicvine import Comicvine
-
 from datetime import datetime
+import sys
+
+_BASE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+if (_7z := _BASE / "7z.exe").exists():
+    rarfile.SEVENZIP_TOOL = str(_7z)
+    rarfile.UNRAR_TOOL = str(_7z)
 
 VOL_CACHE = {}
 EXTS = (".jpg", ".jpeg", ".png", ".webp")
@@ -75,6 +80,7 @@ def id_cover(pages: list[tuple[bytes, str]], client: genai.Client, filepath: Pat
         f"Identify this comic book using Page 1 (cover), Page 2 (indicia/credits if present), and file context.\n"
         f"Filename: '{filepath.name}' | Folder: '{filepath.parent.name}'\n"
         "Check any indicia/copyright text on Page 2 for the exact legal series title, volume/issue number, publisher, year, language (2-letter ISO code like 'en'), and ISBN if present. "
+        "If the cover shows a temporary story-arc banner (e.g. 'War Machine: Weapon of S.H.I.E.L.D.' on an 'Iron Man' issue), use the true legal series title from Page 2 indicia or the filename as series_name, and put the cover banner in alternate_series_name. "
         "Keep 'Annual', 'Special', 'Giant-Size', or the year (e.g. 'Annual 2021') in series_name if part of the title. "
         "For issue_number: NEVER return 'Unknown'. If it is a collected trade paperback (TPB) with a volume number (e.g. Vol. 1, Vol. 2), use that number; if it is an unnumbered one-shot, annual, or TPB, use '1'. "
         "Do NOT add franchise prefixes (like 'Angel:' or 'Batman:') unless shown on the cover, indicia, or filename. "
@@ -178,7 +184,7 @@ def cv_call(fn, log, stop_ev, *args, **kwargs):
             raise
     return fn(*args, **kwargs)
 
-def get_cv_issue(g: CoverGuess, cv: Comicvine, api_key: str, log, stop_ev):
+def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log, stop_ev):
     raw_num = str(g.issue_number or "").strip()
     if raw_num.lower() in ("", "unknown", "none", "n/a", "?"):
         raw_num = "1"
@@ -188,6 +194,8 @@ def get_cv_issue(g: CoverGuess, cv: Comicvine, api_key: str, log, stop_ev):
         vol_cands = VOL_CACHE[cache_key]
     else:
         norm_name = re.sub(r"\s*&\s*", " and ", g.series_name).strip()
+        file_series = re.split(r"\s*#|\s*\(\d{4}", filepath.stem)[0].replace("_", " ").strip()
+        if file_series.lower() == norm_name.lower(): file_series = None
         no_the_q = re.sub(r"^the\s+", "", norm_name, flags=re.I).strip()
         if no_the_q.lower() == norm_name.lower(): no_the_q = None
         prefix_q = g.series_name.split(":")[0].strip() if ":" in g.series_name else None
@@ -198,7 +206,7 @@ def get_cv_issue(g: CoverGuess, cv: Comicvine, api_key: str, log, stop_ev):
         longest_q = max(w, key=len) if w and len(max(w, key=len)) >= 6 else None
         short_q = " ".join(w[:4]) if len(w) > 4 else norm_name
         annual_q = f"{norm_name} Annual" if "annual" not in norm_name.lower() else None
-        qs = list(dict.fromkeys(x for x in [g.series_name, norm_name, no_the_q, stripped_q, short_q, prefix_q, after_dash_q, longest_q, g.alternate_series_name, annual_q, year_num_q, " ".join(w[-3:]), " ".join(w[-2:])] if x))
+        qs = list(dict.fromkeys(x for x in [g.series_name, norm_name, file_series, no_the_q, stripped_q, short_q, prefix_q, after_dash_q, longest_q, g.alternate_series_name, annual_q, year_num_q, " ".join(w[-3:]), " ".join(w[-2:])] if x))
         seen, vol_cands = set(), []
         for q in qs:
             if stop_ev.is_set(): return None
@@ -314,6 +322,8 @@ def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, o
             return log("[!] No new comics to process.", "warn")
         tot = len(files)
         on_prog(0, tot, ok, err_cnt)
+        import requests_cache.serializers as rcs
+        rcs.SERIALIZERS["json"] = rcs.SERIALIZERS["pickle"]
         client, cv = genai.Client(api_key=g), Comicvine(api_key=c, timeout=60)
         try:
             for i, f in enumerate(files, 1):
@@ -338,7 +348,7 @@ def run_batch(paths: list[Path], g: str, c: str, out_root: Path, stop_ev, log, o
                     continue
                 for attempt in range(3):
                     try:
-                        if (match := get_cv_issue(guess, cv, c, log, stop_ev)):
+                        if (match := get_cv_issue(guess, f, cv, c, log, stop_ev)):
                             dest = write_and_organize(f, make_xml(*match, guess=guess, page_count=page_count), out_root, dir_tpl, file_tpl)
                             ok += 1
                             log(f"  -> [OK] Saved: {dest.parent.name}\\{dest.name} (Total: {time.perf_counter() - t0:.1f}s)")

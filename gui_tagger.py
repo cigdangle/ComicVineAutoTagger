@@ -4,8 +4,9 @@ from pathlib import Path
 from tkinterdnd2 import DND_FILES, TkinterDnD
 from tagger_core import run_batch, TEMPLATE_VARS, format_template
 from ui_theme import C, apply_theme, make_card, DriveBrowser
+import sys
+CFG = Path(sys.executable).parent / "config.json" if getattr(sys, "frozen", False) else Path("config.json")
 
-CFG = Path("config.json")
 DEF_DIR = "{Series} ({Volume})"
 DEF_FILE = "{Series} ({Volume}) {Number}"
 SAMPLE_META = {"{Publisher}": "Marvel", "{Series}": "The Avengers", "{Volume}": "1998", "{Number}": "0501", "{RawNumber}": "501", "{Title}": "Avengers Disassembled", "{Year}": "2004", "{Month}": "08"}
@@ -13,6 +14,8 @@ SAMPLE_META = {"{Publisher}": "Marvel", "{Series}": "The Avengers", "{Volume}": 
 class App(TkinterDnD.Tk):
     def __init__(self):
         super().__init__(); self.title("ComicVine Auto-Tagger"); self.geometry("760x720"); self.configure(bg=C["bg"])
+        ico = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)) / "app_icon.ico"
+        if ico.exists(): self.iconbitmap(str(ico))
         self.busy = False; self.stop_ev = threading.Event(); apply_theme(self)
 
         hdr = ttk.Frame(self); hdr.pack(fill="x", padx=16, pady=(12, 6))
