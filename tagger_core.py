@@ -26,6 +26,10 @@ EXTS = (".jpg", ".jpeg", ".png", ".webp")
 clean = lambda s: re.sub(r'[\\/:*?"<>|]', "", str(s or "Unknown")).strip().rstrip(".")
 pad = lambda n: f"{int(m.group(1)):04d}{m.group(2)}" if (m := re.match(r"^(\d+)(.*)$", str(n or "0").strip())) else str(n or "0").strip().zfill(4)
 
+TEMPLATE_VARS = ["{Publisher}", "{Series}", "{Volume}", "{Number}", "{RawNumber}", "{Title}", "{Year}", "{Month}"]
+
+_LAST_CV_CALL = 0.0
+
 class _7zArc:
     def __init__(self, p): self._z = py7zr.SevenZipFile(p, "r"); self._d = None
     def __enter__(self): return self
@@ -87,6 +91,7 @@ def id_cover(pages: list[tuple[bytes, str]], client: genai.Client, filepath: Pat
         "For issue_number: NEVER return 'Unknown'. If it is a collected trade paperback (TPB) with a volume number (e.g. Vol. 1, Vol. 2), use that number; if it is an unnumbered one-shot, annual, or TPB, use '1'. "
         "Do NOT add franchise prefixes (like 'Angel:' or 'Batman:') unless shown on the cover, indicia, or filename. "
         "Extract series_name, alternate_series_name, issue_number, publisher, cover_year, cover_month (1-12), creator_last_name, language_iso, and isbn."
+        "For 'Epic Collection', 'Omnibus', or 'Masterworks' books, extract the full book subtitle and volume number (e.g. 'Star Wars Legends Epic Collection: The Empire', issue '4') rather than a checklist/spine number. "
     )
     parts = [types.Part.from_bytes(data=b, mime_type=m) for b, m in pages] + [prompt]
     for attempt in range(4):
@@ -118,8 +123,6 @@ def make_xml(issue, vol, guess: CoverGuess | None = None, page_count: int = 0) -
             if k in (p.roles or "").lower(): roles[k].append(p.name)
     for k, t in [("writer","Writer"),("penciller","Penciller"),("inker","Inker"),("colorist","Colorist"),("letterer","Letterer"),("cover","CoverArtist")]: add(t, ", ".join(roles[k]))
     ET.indent(root, space="  "); return ET.tostring(root, encoding="utf-8", xml_declaration=True).decode("utf-8")
-
-TEMPLATE_VARS = ["{Publisher}", "{Series}", "{Volume}", "{Number}", "{RawNumber}", "{Title}", "{Year}", "{Month}"]
 
 def clean_part(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", str(s or "")).strip()
@@ -162,8 +165,6 @@ def write_and_organize(src: Path, xml: str, out_root: Path, dir_tpl: str = "{Ser
         zout.writestr("ComicInfo.xml", xml.encode("utf-8"))
     return dest
 
-_LAST_CV_CALL = 0.0
-
 def cv_call(fn, log, stop_ev, *args, **kwargs):
     global _LAST_CV_CALL
     for attempt in range(5):
@@ -192,15 +193,17 @@ def cv_call(fn, log, stop_ev, *args, **kwargs):
                 raise
 
 def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log, stop_ev):
+    norm_name = re.sub(r"\s*&\s*", " and ", g.series_name).strip()
     raw_num = str(g.issue_number or "").strip()
     if raw_num.lower() in ("", "unknown", "none", "n/a", "?"):
         raw_num = "1"
+    fn_m = re.search(r"#\s*0*(\d+[a-zA-Z]?)", filepath.stem)
+    fn_num = fn_m.group(1) if fn_m else None
     year_num_q = f"{g.series_name} {raw_num}" if re.match(r"^(19|20)\d{2}$", raw_num) else None
     cache_key = (g.series_name.lower(), (g.publisher or "").lower(), g.cover_year)
     if cache_key in VOL_CACHE:
         vol_cands = VOL_CACHE[cache_key]
     else:
-        norm_name = re.sub(r"\s*&\s*", " and ", g.series_name).strip()
         file_series = re.split(r"\s*#|\s*\(\d{4}", filepath.stem)[0].replace("_", " ").strip()
         if file_series.lower() == norm_name.lower(): file_series = None
         no_the_q = re.sub(r"^the\s+", "", norm_name, flags=re.I).strip()
@@ -219,12 +222,6 @@ def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log
             if stop_ev.is_set(): return None
             try:
                 vols = cv_call(cv.list_volumes, log, stop_ev, params={"filter": f"name:{q}"}, max_results=500)
-            except Exception as e:
-                if "too long" in str(e).lower() or "timeout" in str(e).lower():
-                    continue
-                raise
-                if len(vols) == 100 and not stop_ev.is_set():
-                    vols = cv_call(cv.list_volumes, log, stop_ev, params={"filter": f"name:{q}", "limit": 100}, max_results=300)
             except Exception as e:
                 if "too long" in str(e).lower() or "timeout" in str(e).lower():
                     continue
@@ -250,15 +247,17 @@ def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log
                     vol_cands.append((sc, v))
             if any(sc >= 1.35 for sc, _ in vol_cands):
                 break
-        if len(vol_cands) >= 20:
+        if len(vol_cands) >= 20 or len(vol_cands) < 3 or prefix_q or no_the_q or " and " in norm_name.lower() or "&" in g.series_name:
+            search_q = (g.alternate_series_name if "epic collection" in norm_name.lower() and g.alternate_series_name else (prefix_q or no_the_q or norm_name))
             try:
-                for v in cv_call(cv_search_vols, log, stop_ev, no_the_q or norm_name, api_key):
+                for v in cv_call(cv_search_vols, log, stop_ev, search_q, api_key):
                     if v.id not in seen:
                         seen.add(v.id)
                         v_norm = re.sub(r"\s*&\s*", " and ", v.name).strip().lower()
                         sc = SequenceMatcher(None, norm_name.lower(), v_norm).ratio()
                         if v_norm == norm_name.lower(): sc += 0.6
                         elif no_the_q and v_norm == no_the_q.lower(): sc += 0.55
+                        elif prefix_q and v_norm == prefix_q.lower(): sc += 0.50
                         if g.publisher and v.publisher and g.publisher.lower() in v.publisher.name.lower(): sc += 0.3
                         if g.cover_year and getattr(v, "start_year", None):
                             ydiff = g.cover_year - int(v.start_year)
@@ -279,9 +278,11 @@ def get_cv_issue(g: CoverGuess, filepath: Path, cv: Comicvine, api_key: str, log
     for v_score, v in vol_cands[:(25 if iss_n > 50 else 8)]:
         if stop_ev.is_set(): return None
         issues = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id},issue_number:{raw_num}"})
-        if not issues and v_score >= 1.25 and raw_num in ("1", "0", ""):
+        if not issues and fn_num and fn_num != raw_num:
+            issues = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id},issue_number:{fn_num}"})        
+        if not issues and v_score >= 1.25 and (raw_num in ("1", "0", "") or "epic collection" in norm_name.lower()):
             all_iss = cv_call(cv.list_issues, log, stop_ev, params={"filter": f"volume:{v.id}"})
-            if len(all_iss) == 1 and str(getattr(all_iss[0], "issue_number", "")).strip() in ("", "0", "1"):
+            if len(all_iss) == 1:
                 issues = all_iss
         for iss in issues:
             sc = v_score
