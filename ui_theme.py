@@ -3,21 +3,17 @@ from tkinter import ttk
 from pathlib import Path
 from tagger_core import get_drives
 
-C = {
-    "bg": "#12141a",
-    "card": "#1b1f29",
-    "inp": "#252a37",
-    "drop": "#182232",
-    "brd": "#2e3546",
-    "acc": "#3b82f6",
-    "acc_h": "#2563eb",
-    "dng": "#ef4444",
-    "dng_h": "#dc2626",
-    "ok": "#10b981",
-    "wrn": "#f59e0b",
-    "txt": "#f1f5f9",
-    "mut": "#94a3b8",
+THEMES = {
+    "dark": {"bg": "#12141a", "card": "#1b1f29", "inp": "#252a37", "drop": "#182232", "brd": "#2e3546",
+             "acc": "#3b82f6", "acc_h": "#2563eb", "dng": "#ef4444", "dng_h": "#dc2626", "ok": "#10b981",
+             "wrn": "#f59e0b", "txt": "#f1f5f9", "mut": "#94a3b8", "btn_h": "#32394b"},
+    "light": {"bg": "#f1f5f9", "card": "#ffffff", "inp": "#e2e8f0", "drop": "#dbeafe", "brd": "#cbd5e1",
+              "acc": "#2563eb", "acc_h": "#1d4ed8", "dng": "#dc2626", "dng_h": "#b91c1c", "ok": "#059669",
+              "wrn": "#d97706", "txt": "#0f172a", "mut": "#475569", "btn_h": "#cbd5e1"},
 }
+C = dict(THEMES["dark"])
+
+def set_theme(mode: str): C.clear(); C.update(THEMES.get(mode, THEMES["dark"]))
 
 def apply_theme(root: tk.Misc):
     s = ttk.Style(root)
@@ -33,11 +29,11 @@ def apply_theme(root: tk.Misc):
     s.map("TEntry", bordercolor=[("focus", C["acc"])])
     s.configure("TCombobox", fieldbackground=C["inp"], background=C["inp"], foreground=C["txt"], arrowcolor=C["txt"], bordercolor=C["brd"])
     s.configure("Sec.TButton", background=C["inp"], foreground=C["txt"], borderwidth=0, padding=(10, 5))
-    s.map("Sec.TButton", background=[("active", "#32394b"), ("disabled", "#1e222d")], foreground=[("disabled", "#64748b")])
+    s.map("Sec.TButton", background=[("active", C["btn_h"]), ("disabled", C["inp"])], foreground=[("disabled", C["mut"])])
     s.configure("Pri.TButton", background=C["acc"], foreground="#fff", borderwidth=0, padding=(12, 5), font=("Segoe UI", 9, "bold"))
-    s.map("Pri.TButton", background=[("active", C["acc_h"]), ("disabled", "#1e3a5f")], foreground=[("disabled", C["mut"])])
+    s.map("Pri.TButton", background=[("active", C["acc_h"]), ("disabled", C["inp"])], foreground=[("disabled", C["mut"])])
     s.configure("Dng.TButton", background=C["dng"], foreground="#fff", borderwidth=0, padding=(10, 5), font=("Segoe UI", 9, "bold"))
-    s.map("Dng.TButton", background=[("active", C["dng_h"]), ("disabled", "#2a1f24")], foreground=[("disabled", "#64748b")])
+    s.map("Dng.TButton", background=[("active", C["dng_h"]), ("disabled", C["inp"])], foreground=[("disabled", C["mut"])])
     s.configure("Mod.Horizontal.TProgressbar", troughcolor=C["inp"], background=C["acc"], borderwidth=0, thickness=8)
 
 def make_card(parent: tk.Misc, title: str) -> ttk.Frame:
