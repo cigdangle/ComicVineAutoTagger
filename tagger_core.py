@@ -42,6 +42,21 @@ class _Rar7zArc:
         )
         self._root = Path(self._tmp.name)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self._tmp.cleanup()
+
+    def namelist(self):
+        return [f.relative_to(self._root).as_posix() for f in self._root.rglob("*") if f.is_file()]
+
+    def infolist(self):
+        return self.namelist()
+
+    def read(self, n):
+        return (self._root / n).read_bytes()
+
 class CoverGuess(BaseModel):
     series_name: str
     alternate_series_name: str | None = None
