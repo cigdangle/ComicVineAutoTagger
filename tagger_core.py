@@ -33,13 +33,14 @@ _LAST_CV_CALL = 0.0
 class _Rar7zArc:
     def __init__(self, p):
         self._tmp = tempfile.TemporaryDirectory()
-        subprocess.run([str(_7z), "x", "-y", f"-o{self._tmp.name}", str(p)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            [str(_7z), "x", "-y", f"-o{self._tmp.name}", str(p)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
         self._root = Path(self._tmp.name)
-    def __enter__(self): return self
-    def __exit__(self, *a): self._tmp.cleanup()
-    def namelist(self): return [f.relative_to(self._root).as_posix() for f in self._root.rglob("*") if f.is_file()]
-    def infolist(self): return self.namelist()
-    def read(self, n): return (self._root / n).read_bytes()
 
 class CoverGuess(BaseModel):
     series_name: str
