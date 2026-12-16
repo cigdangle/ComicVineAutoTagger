@@ -1,4 +1,4 @@
-import os, re, time, winreg, ctypes, zipfile, rarfile, shutil, tempfile
+import os, re, time, winreg, ctypes, zipfile, rarfile, shutil, tempfile, subprocess
 import xml.etree.ElementTree as ET
 import traceback
 import py7zr
@@ -30,15 +30,16 @@ TEMPLATE_VARS = ["{Publisher}", "{Series}", "{Volume}", "{Number}", "{RawNumber}
 
 _LAST_CV_CALL = 0.0
 
-class _7zArc:
-    def __init__(self, p): self._z = py7zr.SevenZipFile(p, "r"); self._d = None
+class _Rar7zArc:
+    def __init__(self, p):
+        self._tmp = tempfile.TemporaryDirectory()
+        subprocess.run([str(_7z), "x", "-y", f"-o{self._tmp.name}", str(p)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._root = Path(self._tmp.name)
     def __enter__(self): return self
-    def __exit__(self, *a): self._z.close()
-    def namelist(self): return self._z.getnames()
-    def infolist(self): return [n for n in self._z.getnames() if not n.endswith("/")]
-    def read(self, n):
-        if self._d is None: self._d = self._z.readall()
-        return self._d[n].read()
+    def __exit__(self, *a): self._tmp.cleanup()
+    def namelist(self): return [f.relative_to(self._root).as_posix() for f in self._root.rglob("*") if f.is_file()]
+    def infolist(self): return self.namelist()
+    def read(self, n): return (self._root / n).read_bytes()
 
 class CoverGuess(BaseModel):
     series_name: str
@@ -61,7 +62,7 @@ def cv_search_vols(q: str, api_key: str) -> list:
 def open_arc(p: Path):
     if zipfile.is_zipfile(p): return zipfile.ZipFile(p, "r")
     if py7zr.is_7zfile(p): return _7zArc(p)
-    return rarfile.RarFile(p, "r")
+    return _Rar7zArc(p) if _7z.exists() else rarfile.RarFile(p, "r")
 
 def get_drives():
     m = ctypes.windll.kernel32.GetLogicalDrives()
